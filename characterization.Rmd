@@ -1,0 +1,1004 @@
+---
+title: "ADIF_TRAGSA"
+author: "Alicia Valdés"
+date: "`r format(Sys.time(), '%d %B %Y')`"
+output:
+  pdf_document: default
+  html_notebook: default
+---
+
+# Load libraries
+
+```{r}
+library(tidyverse)
+library(here)
+library(lubridate)
+library(purrr)
+```
+
+# Load functions
+
+```{r}
+knitr::purl("functions.Rmd", output = "functions.R")
+source("functions.R")
+```
+
+# S2
+
+## Read data S2
+
+```{r}
+all_values_z1 <- read_csv(here(
+  "data", "raw", "S2", "Index_Values_filtred_2017_2025_Z1_v7.csv")) %>%
+  rename(CIRE = CLRE) %>%
+  select(-FID) %>%
+  mutate(zona = 1)
+all_values_z2 <- read_csv(here(
+  "data", "raw", "S2", "Index_Values_filtred_2017_2025_Z2_v7.csv")) %>%
+  rename(CIRE = CLRE) %>%
+  select(-FID) %>%
+  mutate(zona = 2)
+```
+
+```{r}
+all_values_z1
+all_values_z2
+```
+
+## Join data from both zones
+
+```{r}
+all_values <- bind_rows(all_values_z1, all_values_z2) %>%
+  # Create unique identifier combining type and zona
+  mutate(id = paste0(type, "_", zona))
+```
+
+## Average the indices (using all values)
+
+When there is more than one image for each point and day, average the values of the indices:
+
+```{r}
+# Summarize the band values conditionally
+index_summary <- all_values %>%
+  group_by(id, date) %>%
+  summarise(
+    n_images = n_distinct(SAVI),
+    SAVI = if (n_images > 1) mean(SAVI, na.rm = TRUE) else first(SAVI),
+    EVI  = if (n_images > 1) mean(EVI,  na.rm = TRUE) else first(EVI),
+    EVI2  = if (n_images > 1) mean(EVI2,  na.rm = TRUE) else first(EVI2),
+    CIRE  = if (n_images > 1) mean(CIRE,  na.rm = TRUE) else first(CIRE),
+    NDWI  = if (n_images > 1) mean(NDWI,  na.rm = TRUE) else first(NDWI),
+    NDMI  = if (n_images > 1) mean(NDMI,  na.rm = TRUE) else first(NDMI),
+    MSI  = if (n_images > 1) mean(MSI,  na.rm = TRUE) else first(MSI),
+    .groups = "drop"
+  ) 
+
+# Join back to original data
+all_values <- all_values %>%
+  # Remove old band values
+  select(-SAVI, -EVI, -EVI2, -CIRE, -NDWI, -NDMI, -MSI) %>%
+  # Join band_summary
+  left_join(index_summary, by = c("id", "date")) %>%
+  # Keep one row per group
+  distinct(id, date, .keep_all = TRUE)
+```
+
+## Distributions of indices
+
+SAV: Soil-Adjusted Vegetation Index
+EVI: Enhanced Vegetation Index
+EVI2: Enhanced Vegetation Index (with less restrictive correction parameters)
+CIRE: Chlorophyll Index - Red Edge
+NDWI: Normalized Difference Water Index
+NDMI: Normalized Difference Moisture Index
+MSI: Moisture Stress Index
+
+```{r}
+ggplot(all_values, aes(x = SAVI)) + geom_histogram(color = "black", fill = "white")
+ggplot(all_values, aes(x = EVI)) + geom_histogram(color = "black", fill = "white")
+ggplot(all_values, aes(x = EVI2)) + geom_histogram(color = "black", fill = "white")
+ggplot(all_values, aes(x = CIRE)) + geom_histogram(color = "black", fill = "white")
+ggplot(all_values, aes(x = NDWI)) + geom_histogram(color = "black", fill = "white")
+ggplot(all_values, aes(x = NDMI)) + geom_histogram(color = "black", fill = "white")
+ggplot(all_values, aes(x = MSI)) + geom_histogram(color = "black", fill = "white")
+```
+
+Put high or low values of EVI as NA.
+
+```{r}
+all_values <- all_values %>%
+  mutate(EVI = case_when(
+    EVI > 1 ~ NA_real_,
+    EVI < -1 ~ NA_real_,
+    TRUE  ~ EVI))
+```
+
+# Smooth time series for each year using all values
+
+### Calculate DOY and year
+
+```{r}
+all_values <- all_values %>%
+  mutate(DOY = yday(date), year = year(date))
+```
+
+### Calculation
+
+Apply the function
+
+```{r}
+# Identify index columns
+index_cols <- c("SAVI", "EVI", "EVI2", "CIRE", "NDWI", "NDMI", "MSI")
+
+# Apply smooth_ts to each id
+smoothed_ts <- smooth_ts(all_values, index_cols)
+```
+
+See status:
+
+```{r}
+smoothed_ts %>% count(year, status)
+```
+
+All skipped cases (i.e. with less than 10 rows) are from 2017.
+
+```{r}
+all_values %>% filter(year == 2017) %>% filter(if_any(SAVI:MSI, ~ !is.na(.))) %>% distinct(date)
+```
+
+Only 3 dates available in 2017, so remove this year from analyses.
+
+```{r}
+smoothed_ts <- smoothed_ts %>% filter(year != 2017)
+```
+
+### Add original values to the smoothed time series
+
+```{r}
+smoothed_ts <- smoothed_ts %>%
+  # Join to get original values of indices
+  left_join(all_values %>%
+              select(type, zona, id, year, date, DOY, SAVI, EVI, EVI2, CIRE, 
+                     NDWI, NDMI, MSI) %>%
+              pivot_longer(cols = c(SAVI, EVI, EVI2, CIRE, NDWI, NDMI, MSI), 
+                           names_to = "index", 
+                           values_to = "value_orig"))
+```
+
+### Plots each year
+
+#### SAVI
+
+```{r}
+ggplot() +
+  geom_point(data = smoothed_ts %>% filter(index == "SAVI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts %>% filter(index == "SAVI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars (year))
+ggsave(filename = here("output", "figures", "SAVI_each_year.tiff"), 
+                       width = 20, height = 20, units = "cm")
+```
+
+#### EVI
+
+```{r}
+ggplot() +
+  geom_point(data = smoothed_ts %>% filter(index == "EVI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts %>% filter(index == "EVI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars (year))
+ggsave(filename = here("output", "figures", "EVI_each_year.tiff"), 
+                       width = 20, height = 20, units = "cm")
+```
+
+#### EVI2
+
+```{r}
+ggplot() +
+  geom_point(data = smoothed_ts %>% filter(index == "EVI2"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts %>% filter(index == "EVI2"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars (year))
+ggsave(filename = here("output", "figures", "EVI2_each_year.tiff"), 
+                       width = 20, height = 20, units = "cm")
+```
+
+#### CIRE
+
+```{r}
+ggplot() +
+  geom_point(data = smoothed_ts %>% filter(index == "CIRE"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts %>% filter(index == "CIRE"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars (year))
+ggsave(filename = here("output", "figures", "CIRE_each_year.tiff"), 
+                       width = 20, height = 20, units = "cm")
+```
+
+#### NDWI
+
+```{r}
+ggplot() +
+  geom_point(data = smoothed_ts %>% filter(index == "NDWI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts %>% filter(index == "NDWI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars (year))
+ggsave(filename = here("output", "figures", "NDWI_each_year.tiff"), 
+                       width = 20, height = 20, units = "cm")
+```
+
+#### NDMI
+
+```{r}
+ggplot() +
+  geom_point(data = smoothed_ts %>% filter(index == "NDMI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts %>% filter(index == "NDMI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars (year))
+ggsave(filename = here("output", "figures", "NDMI_each_year.tiff"), 
+                       width = 20, height = 20, units = "cm")
+```
+
+#### MSI
+
+```{r}
+ggplot() +
+  geom_point(data = smoothed_ts %>% filter(index == "MSI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts %>% filter(index == "MSI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars(year))
+ggsave(filename = here("output", "figures", "MSI_each_year.tiff"), 
+                       width = 20, height = 20, units = "cm")
+```
+
+### Plots each year together
+
+#### SAVI
+
+```{r}
+ggplot() +
+    geom_point(data = smoothed_ts %>% filter(index == "SAVI"),
+               aes(x = DOY, y = value_orig, color = factor(zona)), 
+               alpha = 0.3, size = 0.75) +
+    geom_line(data = smoothed_ts %>% filter(index == "SAVI"),
+              aes(x = DOY, y = value, color = factor(zona), group = year), 
+              linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars(zona))
+ggsave(filename = here("output", "figures", "SAVI_each_year_together.tiff"), 
+                       width = 20, height = 10, units = "cm")
+```
+
+#### EVI
+
+```{r}
+ggplot() +
+    geom_point(data = smoothed_ts %>% filter(index == "EVI"),
+               aes(x = DOY, y = value_orig, color = factor(zona)), 
+               alpha = 0.3, size = 0.75) +
+    geom_line(data = smoothed_ts %>% filter(index == "EVI"),
+              aes(x = DOY, y = value, color = factor(zona), group = year), 
+              linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars(zona))
+ggsave(filename = here("output", "figures", "EVI_each_year_together.tiff"), 
+                       width = 20, height = 10, units = "cm")
+```
+
+#### EVI2
+
+```{r}
+ggplot() +
+    geom_point(data = smoothed_ts %>% filter(index == "EVI2"),
+               aes(x = DOY, y = value_orig, color = factor(zona)), 
+               alpha = 0.3, size = 0.75) +
+    geom_line(data = smoothed_ts %>% filter(index == "EVI2"),
+              aes(x = DOY, y = value, color = factor(zona), group = year), 
+              linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars(zona))
+ggsave(filename = here("output", "figures", "EVI2_each_year_together.tiff"), 
+                       width = 20, height = 10, units = "cm")
+```
+
+#### CIRE
+
+```{r}
+ggplot() +
+    geom_point(data = smoothed_ts %>% filter(index == "CIRE"),
+               aes(x = DOY, y = value_orig, color = factor(zona)), 
+               alpha = 0.3, size = 0.75) +
+    geom_line(data = smoothed_ts %>% filter(index == "CIRE"),
+              aes(x = DOY, y = value, color = factor(zona), group = year), 
+              linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars(zona))
+ggsave(filename = here("output", "figures", "CIRE_each_year_together.tiff"), 
+                       width = 20, height = 10, units = "cm")
+```
+
+#### NDWI
+
+```{r}
+ggplot() +
+    geom_point(data = smoothed_ts %>% filter(index == "NDWI"),
+               aes(x = DOY, y = value_orig, color = factor(zona)), 
+               alpha = 0.3, size = 0.75) +
+    geom_line(data = smoothed_ts %>% filter(index == "NDWI"),
+              aes(x = DOY, y = value, color = factor(zona), group = year), 
+              linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars(zona))
+ggsave(filename = here("output", "figures", "NDWI_each_year_together.tiff"), 
+                       width = 20, height = 10, units = "cm")
+```
+
+#### NDMI
+
+```{r}
+ggplot() +
+    geom_point(data = smoothed_ts %>% filter(index == "NDMI"),
+               aes(x = DOY, y = value_orig, color = factor(zona)), 
+               alpha = 0.3, size = 0.75) +
+    geom_line(data = smoothed_ts %>% filter(index == "NDMI"),
+              aes(x = DOY, y = value, color = factor(zona), group = year), 
+              linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars(zona))
+ggsave(filename = here("output", "figures", "NDMI_each_year_together.tiff"), 
+                       width = 20, height = 10, units = "cm")
+```
+
+#### MSI
+
+```{r}
+ggplot() +
+    geom_point(data = smoothed_ts %>% filter(index == "MSI"),
+               aes(x = DOY, y = value_orig, color = factor(zona)), 
+               alpha = 0.3, size = 0.75) +
+    geom_line(data = smoothed_ts %>% filter(index == "MSI"),
+              aes(x = DOY, y = value, color = factor(zona), group = year), 
+              linewidth = 0.5) +
+  facet_grid(cols = vars(type), rows = vars(zona))
+ggsave(filename = here("output", "figures", "MSI_each_year_together.tiff"), 
+                       width = 20, height = 10, units = "cm")
+```
+
+### Plot complete S2 time series
+
+#### SAVI
+
+```{r}
+ggplot(smoothed_ts %>%
+         filter(index == "SAVI")) +
+  geom_point(aes(x = date, y = value_orig, color = factor(zona)), alpha = 0.2) +
+  geom_line(aes(x = date, y = value, color = factor(zona))) +
+    labs(title = "Serie temporal de SAVI con S2", 
+         x = "Fecha", y = "SAVI") +
+  scale_x_date(breaks = seq(from = as.Date("2018-01-01"),
+                            to   = as.Date("2025-12-31"),
+                            by   = "1 year"),
+               date_labels = "%Y",
+               # Yearly vertical gridlines:
+               minor_breaks = seq(as.Date("2018-01-01"), as.Date("2025-12-31"),
+                                  by = "1 month")) +
+  theme_minimal() + theme(legend.position = "top") +
+  theme(panel.grid.major.x = element_line(color = "grey80", linewidth = 0.3)) +
+  facet_grid(rows = vars(type))
+ggsave(filename = here("output", "figures", "SAVI_timeseries_S2.tiff"), 
+                       width = 30, height = 30, units = "cm")
+```
+
+#### NDMI
+
+```{r}
+ggplot(smoothed_ts %>%
+         filter(index == "NDMI")) +
+  geom_point(aes(x = date, y = value_orig, color = factor(zona)), alpha = 0.2) +
+  geom_line(aes(x = date, y = value, color = factor(zona))) +
+    labs(title = "Serie temporal de NDMI con S2", 
+         x = "Fecha", y = "NDMI") +
+  scale_x_date(breaks = seq(from = as.Date("2018-01-01"),
+                            to   = as.Date("2025-12-31"),
+                            by   = "1 year"),
+               date_labels = "%Y",
+               # Yearly vertical gridlines:
+               minor_breaks = seq(as.Date("2018-01-01"), as.Date("2025-12-31"),
+                                  by = "1 month")) +
+  theme_minimal() + theme(legend.position = "top") +
+  theme(panel.grid.major.x = element_line(color = "grey80", linewidth = 0.3)) +
+  facet_grid(rows = vars(type))
+ggsave(filename = here("output", "figures", "NDMI_timeseries_S2.tiff"), 
+                       width = 30, height = 30, units = "cm")
+```
+
+## Smooth time series for all years using all values
+
+### Calculation
+
+Apply the function
+
+```{r}
+# Apply smooth_ts to each id
+smoothed_ts_allyears <- smooth_ts_allyears(all_values, index_cols)
+```
+
+### Add type and zona
+
+```{r}
+smoothed_ts_allyears <- smoothed_ts_allyears %>%
+  left_join(all_values %>% distinct(id, type, zona))
+```
+
+### Original values of indices
+
+```{r}
+value_orig <- all_values %>%
+  select(type, zona, id, year, date, DOY, SAVI, EVI, EVI2, CIRE, NDWI, NDMI,
+         MSI) %>%
+  pivot_longer(cols = c(SAVI, EVI, EVI2, CIRE, NDWI, NDMI, MSI), 
+               names_to = "index", values_to = "value_orig")
+```
+
+### Plots all years
+
+#### SAVI
+
+```{r}
+ggplot() +
+  geom_point(data = value_orig %>% filter(index == "SAVI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts_allyears %>% filter(index == "SAVI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type))
+ggsave(filename = here("output", "figures", "SAVI_all_years.tiff"), 
+                       width = 24, height = 8, units = "cm")
+```
+
+#### EVI
+
+```{r}
+ggplot() +
+  geom_point(data = value_orig %>% filter(index == "EVI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts_allyears %>% filter(index == "EVI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type))
+ggsave(filename = here("output", "figures", "EVI_all_years.tiff"), 
+                       width = 24, height = 8, units = "cm")
+```
+
+#### EVI2
+
+```{r}
+ggplot() +
+  geom_point(data = value_orig %>% filter(index == "EVI2"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts_allyears %>% filter(index == "EVI2"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type))
+ggsave(filename = here("output", "figures", "EVI2_all_years.tiff"), 
+                       width = 24, height = 8, units = "cm")
+```
+
+#### CIRE
+
+```{r}
+ggplot() +
+  geom_point(data = value_orig %>% filter(index == "CIRE"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts_allyears %>% filter(index == "CIRE"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type))
+ggsave(filename = here("output", "figures", "CIRE_all_years.tiff"), 
+                       width = 24, height = 8, units = "cm")
+```
+
+#### NDWI
+
+```{r}
+ggplot() +
+  geom_point(data = value_orig %>% filter(index == "NDWI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts_allyears %>% filter(index == "NDWI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type))
+ggsave(filename = here("output", "figures", "NDWI_all_years.tiff"), 
+                       width = 24, height = 8, units = "cm")
+```
+
+#### NDMI
+
+```{r}
+ggplot() +
+  geom_point(data = value_orig %>% filter(index == "NDMI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts_allyears %>% filter(index == "NDMI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type))
+ggsave(filename = here("output", "figures", "NDMI_all_years.tiff"), 
+                       width = 24, height = 8, units = "cm")
+```
+
+#### MSI
+
+```{r}
+ggplot() +
+  geom_point(data = value_orig %>% filter(index == "MSI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts_allyears %>% filter(index == "MSI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5) +
+  facet_grid(cols = vars(type))
+ggsave(filename = here("output", "figures", "MSI_all_years.tiff"), 
+                       width = 24, height = 8, units = "cm")
+```
+
+# Landsat (mean)
+
+## Read data Landsat (mean)
+
+```{r}
+all_values_Landsat_mean <- read_delim(here(
+  "data", "raw","Landsat", "SAVI_NDMI_MeanValues_filtred_1984_2024.csv"),
+  delim = ";", locale = locale(decimal_mark = ",")) %>%
+  # Filter the two IDs we need
+  filter(ID == 1122 | ID == 1137) %>%
+  mutate(zona = ifelse(ID == 1122, 1, 2), type = "turbera", 
+         id = paste0(type, "_", zona), DOY = yday(date), year = year(date)) %>%
+  select(-ID) 
+```
+
+```{r}
+all_values_Landsat_mean
+```
+
+## Average the indices (using all values)
+
+When there is more than one image for each point and day, average the values of the indices:
+
+```{r}
+# Summarize the band values conditionally
+index_summary_Landsat_mean <- all_values_Landsat_mean %>%
+  group_by(id, date) %>%
+  summarise(
+    n_images = n_distinct(SAVI),
+    SAVI = if (n_images > 1) mean(SAVI, na.rm = TRUE) else first(SAVI),
+    NDMI  = if (n_images > 1) mean(NDMI,  na.rm = TRUE) else first(NDMI),
+    .groups = "drop"
+  ) 
+
+# Join back to original data
+all_values_Landsat_mean <- all_values_Landsat_mean %>%
+  # Remove old band values
+  select(-SAVI, -NDMI) %>%
+  # Join band_summary
+  left_join(index_summary_Landsat_mean, by = c("id", "date")) %>%
+  # Keep one row per group
+  distinct(id, date, .keep_all = TRUE)
+```
+
+## Distributions of indices
+
+SAV: Soil-Adjusted Vegetation Index
+NDMI: Normalized Difference Moisture Index
+
+```{r}
+ggplot(all_values_Landsat_mean, aes(x = SAVI)) + geom_histogram(color = "black", fill = "white")
+ggplot(all_values_Landsat_mean, aes(x = NDMI)) + geom_histogram(color = "black", fill = "white")
+```
+
+## Smooth time series for each year using all values
+
+### Calculation
+
+Apply the function
+
+```{r}
+# Identify index columns
+index_cols_Landsat <- c("SAVI", "NDMI")
+
+# Apply smooth_ts_Landsat to each id
+smoothed_ts_Landsat_mean <- smooth_ts_Landsat(all_values_Landsat_mean, index_cols_Landsat)
+```
+
+See status:
+
+```{r}
+smoothed_ts_Landsat_mean %>% 
+  count(year, id, index, status) %>% 
+  select(year, id, status, n) %>%
+  distinct() %>%
+  pivot_wider(names_from = id, values_from = c(status, n), names_sep = "_")
+```
+
+### Add original values to the smoothed time series
+
+```{r}
+smoothed_ts_Landsat_mean <- smoothed_ts_Landsat_mean %>%
+  # Join to get original values of indices
+  left_join(all_values_Landsat_mean %>%
+              select(type, zona, id, year, date, DOY, SAVI, NDMI) %>%
+              pivot_longer(cols = c(SAVI, NDMI), 
+                           names_to = "index", 
+                           values_to = "value_orig"))
+```
+
+### Plots each year together
+
+#### SAVI
+
+```{r}
+ggplot() +
+    geom_point(data = smoothed_ts_Landsat_mean %>% filter(index == "SAVI"),
+               aes(x = DOY, y = value_orig, color = factor(zona)), 
+               alpha = 0.3, size = 0.75) +
+    geom_line(data = smoothed_ts_Landsat_mean %>% filter(index == "SAVI"),
+              aes(x = DOY, y = value, color = factor(zona), group = year), 
+              linewidth = 0.25) +
+  facet_grid(cols = vars(type), rows = vars(zona))
+ggsave(filename = 
+         here("output", "figures", "SAVI_each_year_together_Landsat_mean.tiff"), 
+       width = 10, height = 10, units = "cm")
+```
+
+#### NDMI
+
+```{r}
+ggplot() +
+    geom_point(data = smoothed_ts_Landsat_mean %>% filter(index == "NDMI"),
+               aes(x = DOY, y = value_orig, color = factor(zona)), 
+               alpha = 0.3, size = 0.75) +
+    geom_line(data = smoothed_ts_Landsat_mean %>% filter(index == "NDMI"),
+              aes(x = DOY, y = value, color = factor(zona), group = year), 
+              linewidth = 0.25) +
+  facet_grid(cols = vars(type), rows = vars(zona))
+ggsave(filename = 
+         here("output", "figures", "NDMI_each_year_together_Landsat_mean.tiff"), 
+       width = 10, height = 10, units = "cm")
+```
+
+### Plot complete Landsat time series
+
+#### SAVI
+
+```{r}
+ggplot(smoothed_ts_Landsat_mean %>%
+         filter(index == "SAVI")) +
+  geom_point(aes(x = date, y = value_orig, color = id), alpha = 0.2) +
+  geom_line(aes(x = date, y = value, color = id)) +
+    labs(title = "Serie temporal de SAVI con Landsat (mean)", 
+         x = "Fecha", y = "SAVI") +
+  scale_x_date(breaks = seq(from = as.Date("1985-01-01"),
+                            to   = as.Date("2025-12-31"),
+                            by   = "5 years"),
+               date_labels = "%Y",
+               # Yearly vertical gridlines:
+               minor_breaks = seq(as.Date("1985-01-01"), as.Date("2025-12-31"), 
+                                  by = "1 year")) +
+  theme_minimal() + theme(legend.position = "top") +
+  theme(panel.grid.major.x = element_line(color = "grey80", linewidth = 0.3))
+ggsave(filename = here("output", "figures", "SAVI_timeseries_Landsat_mean.tiff"), 
+                       width = 30, height = 10, units = "cm")
+```
+
+#### NDMI
+
+```{r}
+ggplot(smoothed_ts_Landsat_mean %>%
+         filter(index == "NDMI")) +
+  geom_point(aes(x = date, y = value_orig, color = id), alpha = 0.2) +
+  geom_line(aes(x = date, y = value, color = id)) +
+    labs(title = "Serie temporal de NDMI con Landsat (mean)", 
+         x = "Fecha", y = "NDMI") +
+  scale_x_date(breaks = seq(from = as.Date("1985-01-01"),
+                            to   = as.Date("2025-12-31"),
+                            by   = "5 years"),
+               date_labels = "%Y",
+               # Yearly vertical gridlines:
+               minor_breaks = seq(as.Date("1985-01-01"), as.Date("2025-12-31"), 
+                                  by = "1 year")) +
+  theme_minimal() + theme(legend.position = "top") +
+  theme(panel.grid.major.x = element_line(color = "grey80", linewidth = 0.3))
+ggsave(filename = here("output", "figures", "NDMI_timeseries_Landsat_mean.tiff"), 
+                       width = 30, height = 10, units = "cm")
+```
+
+## Smooth time series for all years using all values
+
+### Calculation
+
+Apply the function
+
+```{r}
+# Apply smooth_ts_allyears_Landsat to each id
+smoothed_ts_allyears_Landsat_mean <- smooth_ts_allyears_Landsat(
+  all_values_Landsat_mean, index_cols_Landsat)
+```
+
+### Add type and zona
+
+```{r}
+smoothed_ts_allyears_Landsat_mean <- smoothed_ts_allyears_Landsat_mean %>%
+  left_join(all_values_Landsat_mean %>% distinct(id, type, zona))
+```
+
+### Original values of indices
+
+```{r}
+value_orig_Landsat_mean <- all_values_Landsat_mean %>%
+  select(type, zona, id, year, date, DOY, SAVI, NDMI) %>%
+  pivot_longer(cols = c(SAVI, NDMI), 
+               names_to = "index", values_to = "value_orig")
+```
+
+### Plots all years
+
+#### SAVI
+
+```{r}
+ggplot() +
+  geom_point(data = value_orig_Landsat_mean %>% filter(index == "SAVI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts_allyears_Landsat_mean %>% filter(index == "SAVI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5)
+ggsave(filename = here("output", "figures", "SAVI_all_years_Landsat_mean.tiff"), 
+                       width = 10, height = 8, units = "cm")
+```
+
+#### NDMI
+
+```{r}
+ggplot() +
+  geom_point(data = value_orig_Landsat_mean %>% filter(index == "NDMI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts_allyears_Landsat_mean %>% filter(index == "NDMI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5)
+ggsave(filename = here("output", "figures", "NDMI_all_years_Landsat_mean.tiff"), 
+                       width = 10, height = 8, units = "cm")
+```
+
+# Landsat (max)
+
+## Read data Landsat (max)
+
+```{r}
+all_values_Landsat_max <- read_delim(here(
+  "data", "raw","Landsat", "SAVI_NDMI_MaxValues_filtred_1984_2024.csv"),
+  delim = ";", locale = locale(decimal_mark = ",")) %>%
+  # Filter the two IDs we need
+  filter(ID == 1122 | ID == 1137) %>%
+  mutate(zona = ifelse(ID == 1122, 1, 2), type = "turbera", 
+         id = paste0(type, "_", zona), DOY = yday(date), year = year(date)) %>%
+  select(-ID) 
+```
+
+```{r}
+all_values_Landsat_max
+```
+
+## Average the indices (using all values)
+
+When there is more than one image for each point and day, average the values of the indices:
+
+```{r}
+# Summarize the band values conditionally
+index_summary_Landsat_max <- all_values_Landsat_max %>%
+  group_by(id, date) %>%
+  summarise(
+    n_images = n_distinct(SAVI),
+    SAVI = if (n_images > 1) mean(SAVI, na.rm = TRUE) else first(SAVI),
+    NDMI  = if (n_images > 1) mean(NDMI,  na.rm = TRUE) else first(NDMI),
+    .groups = "drop"
+  ) 
+
+# Join back to original data
+all_values_Landsat_max <- all_values_Landsat_max %>%
+  # Remove old band values
+  select(-SAVI, -NDMI) %>%
+  # Join band_summary
+  left_join(index_summary_Landsat_max, by = c("id", "date")) %>%
+  # Keep one row per group
+  distinct(id, date, .keep_all = TRUE)
+```
+
+## Distributions of indices
+
+SAV: Soil-Adjusted Vegetation Index
+NDMI: Normalized Difference Moisture Index
+
+```{r}
+ggplot(all_values_Landsat_max, aes(x = SAVI)) + geom_histogram(color = "black", fill = "white")
+ggplot(all_values_Landsat_max, aes(x = NDMI)) + geom_histogram(color = "black", fill = "white")
+```
+
+## Smooth time series for each year using all values
+
+### Calculation
+
+Apply the function
+
+```{r}
+# Apply smooth_ts_Landsat to each id
+smoothed_ts_Landsat_max <- smooth_ts_Landsat(all_values_Landsat_max, index_cols_Landsat)
+```
+
+See status:
+
+```{r}
+smoothed_ts_Landsat_max %>% 
+  count(year, id, index, status) %>% 
+  select(year, id, status, n) %>%
+  distinct() %>%
+  pivot_wider(names_from = id, values_from = c(status, n), names_sep = "_")
+```
+
+### Add original values to the smoothed time series
+
+```{r}
+smoothed_ts_Landsat_max <- smoothed_ts_Landsat_max %>%
+  # Join to get original values of indices
+  left_join(all_values_Landsat_max %>%
+              select(type, zona, id, year, date, DOY, SAVI, NDMI) %>%
+              pivot_longer(cols = c(SAVI, NDMI), 
+                           names_to = "index", 
+                           values_to = "value_orig"))
+```
+
+### Plots each year together
+
+#### SAVI
+
+```{r}
+ggplot() +
+    geom_point(data = smoothed_ts_Landsat_max %>% filter(index == "SAVI"),
+               aes(x = DOY, y = value_orig, color = factor(zona)), 
+               alpha = 0.3, size = 0.75) +
+    geom_line(data = smoothed_ts_Landsat_max %>% filter(index == "SAVI"),
+              aes(x = DOY, y = value, color = factor(zona), group = year), 
+              linewidth = 0.25) +
+  facet_grid(cols = vars(type), rows = vars(zona))
+ggsave(filename = 
+         here("output", "figures", "SAVI_each_year_together_Landsat_max.tiff"), 
+       width = 10, height = 10, units = "cm")
+```
+
+#### NDMI
+
+```{r}
+ggplot() +
+    geom_point(data = smoothed_ts_Landsat_max %>% filter(index == "NDMI"),
+               aes(x = DOY, y = value_orig, color = factor(zona)), 
+               alpha = 0.3, size = 0.75) +
+    geom_line(data = smoothed_ts_Landsat_max %>% filter(index == "NDMI"),
+              aes(x = DOY, y = value, color = factor(zona), group = year), 
+              linewidth = 0.25) +
+  facet_grid(cols = vars(type), rows = vars(zona))
+ggsave(filename = 
+         here("output", "figures", "NDMI_each_year_together_Landsat_max.tiff"), 
+       width = 10, height = 10, units = "cm")
+```
+
+### Plot complete Landsat time series
+
+#### SAVI
+
+```{r}
+ggplot(smoothed_ts_Landsat_max %>%
+         filter(index == "SAVI")) +
+  geom_point(aes(x = date, y = value_orig, color = id), alpha = 0.2) +
+  geom_line(aes(x = date, y = value, color = id)) +
+    labs(title = "Serie temporal de SAVI con Landsat (max)", 
+         x = "Fecha", y = "SAVI") +
+  scale_x_date(breaks = seq(from = as.Date("1985-01-01"),
+                            to   = as.Date("2025-12-31"),
+                            by   = "5 years"),
+               date_labels = "%Y",
+               # Yearly vertical gridlines:
+               minor_breaks = seq(as.Date("1985-01-01"), as.Date("2025-12-31"), 
+                                  by = "1 year")) +
+  theme_minimal() + theme(legend.position = "top") +
+  theme(panel.grid.major.x = element_line(color = "grey80", linewidth = 0.3))
+ggsave(filename = here("output", "figures", "SAVI_timeseries_Landsat_max.tiff"), 
+                       width = 30, height = 10, units = "cm")
+```
+
+#### NDMI
+
+```{r}
+ggplot(smoothed_ts_Landsat_max %>%
+         filter(index == "NDMI")) +
+  geom_point(aes(x = date, y = value_orig, color = id), alpha = 0.2) +
+  geom_line(aes(x = date, y = value, color = id)) +
+    labs(title = "Serie temporal de NDMI con Landsat (max)", 
+         x = "Fecha", y = "NDMI") +
+  scale_x_date(breaks = seq(from = as.Date("1985-01-01"),
+                            to   = as.Date("2025-12-31"),
+                            by   = "5 years"),
+               date_labels = "%Y",
+               # Yearly vertical gridlines:
+               minor_breaks = seq(as.Date("1985-01-01"), as.Date("2025-12-31"), 
+                                  by = "1 year")) +
+  theme_minimal() + theme(legend.position = "top") +
+  theme(panel.grid.major.x = element_line(color = "grey80", linewidth = 0.3))
+ggsave(filename = here("output", "figures", "NDMI_timeseries_Landsat_max.tiff"), 
+                       width = 30, height = 10, units = "cm")
+```
+
+## Smooth time series for all years using all values
+
+### Calculation
+
+Apply the function
+
+```{r}
+# Apply smooth_ts_allyears_Landsat to each id
+smoothed_ts_allyears_Landsat_max <- smooth_ts_allyears_Landsat(
+  all_values_Landsat_max, index_cols_Landsat)
+```
+
+### Add type and zona
+
+```{r}
+smoothed_ts_allyears_Landsat_max <- smoothed_ts_allyears_Landsat_max %>%
+  left_join(all_values_Landsat_max %>% distinct(id, type, zona))
+```
+
+### Original values of indices
+
+```{r}
+value_orig_Landsat_max <- all_values_Landsat_max %>%
+  select(type, zona, id, year, date, DOY, SAVI, NDMI) %>%
+  pivot_longer(cols = c(SAVI, NDMI), 
+               names_to = "index", values_to = "value_orig")
+```
+
+### Plots all years
+
+#### SAVI
+
+```{r}
+ggplot() +
+  geom_point(data = value_orig_Landsat_max %>% filter(index == "SAVI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts_allyears_Landsat_max %>% filter(index == "SAVI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5)
+ggsave(filename = here("output", "figures", "SAVI_all_years_Landsat_max.tiff"), 
+                       width = 10, height = 8, units = "cm")
+```
+
+#### NDMI
+
+```{r}
+ggplot() +
+  geom_point(data = value_orig_Landsat_max %>% filter(index == "NDMI"),
+             aes(x = DOY, y = value_orig, color = factor(zona)), alpha = 0.3, size = 0.75) +
+  geom_line(data = smoothed_ts_allyears_Landsat_max %>% filter(index == "NDMI"),
+            aes(x = DOY, y = value, color = factor(zona), group = factor(zona)), 
+            linewidth = 0.5)
+ggsave(filename = here("output", "figures", "NDMI_all_years_Landsat_max.tiff"), 
+                       width = 10, height = 8, units = "cm")
+```
+
+# Session info
+
+```{r}
+sessionInfo()
+```
